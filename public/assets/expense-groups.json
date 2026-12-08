@@ -1,0 +1,11 @@
+[
+  {"number":"1","keys":["per_diem_1","per_diem_2"],"top":179,"bottom":215.7,"titleY":189.2,"titleWidth":105},
+  {"number":"2","keys":["lodging_1","lodging_2"],"top":216.2,"bottom":255.5,"titleY":226.5,"titleWidth":105},
+  {"number":"3","keys":["speaker_fee"],"top":258,"bottom":280,"titleY":269.5,"titleWidth":105},
+  {"number":"4","keys":["student_lunch"],"top":284,"bottom":305,"titleY":294,"titleWidth":113},
+  {"number":"5","keys":["food"],"top":308,"bottom":330,"titleY":318.7,"titleWidth":105},
+  {"number":"6","keys":["refreshments"],"top":332.5,"bottom":354,"titleY":343.2,"titleWidth":115},
+  {"number":"7","keys":["venue_cost"],"top":357,"bottom":378.5,"titleY":367.5,"titleWidth":115},
+  {"number":"8","keys":["transport_1","transport_2"],"top":382,"bottom":421.8,"titleY":392.7,"titleWidth":71},
+  {"number":"9","keys":["other_1","other_2"],"top":425,"bottom":466,"titleY":435.8,"titleWidth":71}
+]

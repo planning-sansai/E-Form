@@ -1,0 +1,6 @@
+{
+  "/api.php": {
+    "target": "http://127.0.0.1/E-Form",
+    "changeOrigin": true
+  }
+}
