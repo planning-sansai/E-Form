@@ -49,14 +49,16 @@ export function estimateFields(values:Record<string,string>, rows:string[]) {
   const computed:Record<string,string> = {};
   let total = 0n;
   let any = false;
-  let invalid = false;
+  const invalidFields:string[] = [];
   for (const row of rows) {
     const [people,rate,days] = ['people','rate','days'].map(key => (values[row+'_'+key] || '').trim());
     computed[row+'_total'] = '';
     if (!people && !rate && !days) continue;
     const cost = satang(rate);
     if (!countPattern.test(people) || !countPattern.test(days) || cost === null) {
-      invalid = true;
+      if (!countPattern.test(people)) invalidFields.push(row+'_people');
+      if (cost === null) invalidFields.push(row+'_rate');
+      if (!countPattern.test(days)) invalidFields.push(row+'_days');
       continue;
     }
     const subtotal = BigInt(people)*cost*BigInt(days);
@@ -68,11 +70,11 @@ export function estimateFields(values:Record<string,string>, rows:string[]) {
     const raw = (values[key] || '').trim();
     if (!raw) continue;
     const cost = satang(raw);
-    if (cost === null) { invalid = true; continue; }
+    if (cost === null) { invalidFields.push(key); continue; }
     total += cost;
     any = true;
   }
   computed['estimate_grand_total'] = any ? amount(total) : '';
   computed['estimate_total_words'] = any ? thaiMoney(total/100n,total%100n) : '';
-  return {computed,invalid};
+  return {computed,invalidFields};
 }

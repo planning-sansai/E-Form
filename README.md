@@ -30,18 +30,12 @@ PDF ใช้ต้นฉบับสองหน้าและวาดข้�
 
 ผู้ยื่นเลือกชื่อจากช่องชื่อผู้ยืมบนหน้าใดก็ได้ ชื่อเดียวกันจะแสดงในช่องชื่อผู้ยืมทั้งสองหน้า และช่องตัวบรรจงใต้ลายเซ็นผู้ยืมและผู้รับเงิน ระบบยังรับชื่อที่พิมพ์เองได้เมื่อค้นไม่พบหรือยังไม่ได้เชื่อมระบบ HR
 
-หากโรงเรียนอนุญาตให้ค้นชื่อผ่านลิงก์สาธารณะ ให้ผู้ดูแลสร้าง view นี้ในฐานข้อมูล HR และให้บัญชี MySQL แยกของ E-Form มีสิทธิ์ `SELECT` เฉพาะ view นี้
+หากโรงเรียนอนุญาตให้ค้นชื่อผ่านลิงก์สาธารณะ ให้ผู้ดูแลนำเข้า `scripts/hr-personnel-view.sql` ใน phpMyAdmin ของโรงเรียน โดยใช้บัญชีผู้ดูแลฐาน `sansai_school` สคริปต์สร้าง view จากบัญชีที่ได้รับอนุมัติและแสดงจำนวนรายการ จากนั้นสร้างบัญชีฐานข้อมูล `eform_hr_reader` บน `localhost` ด้วยรหัสผ่านใหม่ และให้สิทธิ์อ่านเฉพาะ view ผ่าน SQL นี้
 
 ```sql
-CREATE SQL SECURITY DEFINER VIEW eform_personnel_names AS
-SELECT TRIM(CONCAT(TRIM(COALESCE(prefix, '')), TRIM(first_name), ' ', TRIM(last_name))) AS full_name,
-       TRIM(first_name) AS first_name,
-       TRIM(last_name) AS last_name
-FROM users
-WHERE status = 'approved'
-  AND COALESCE(role, '') NOT IN ('pa', 'student')
-  AND TRIM(first_name) <> ''
-  AND TRIM(last_name) <> '';
+GRANT SELECT ON `sansai_school`.`eform_personnel_names` TO 'eform_hr_reader'@'localhost';
 ```
 
-ตั้งค่า `EFORM_HR_DSN`, `EFORM_HR_USER` และ `EFORM_HR_PASSWORD` ในสภาพแวดล้อม PHP ของ E-Form และใส่ `charset=utf8mb4` ใน DSN เปิด `EFORM_HR_PUBLIC_LOOKUP=1` เฉพาะเมื่อต้องการให้ผู้ที่เปิดลิงก์แบบฟอร์มค้นชื่อได้ ผลค้นคืนเฉพาะชื่อเต็มไม่เกิน 8 รายการต่อครั้ง หลังจากพิมพ์อย่างน้อย 3 ตัวอักษร
+คัดลอก `scripts/hr.local.example.json` ไปเป็น `hr.local.json` ในโฟลเดอร์ส่วนตัวที่เก็บ `finance.local.json` บนเซิร์ฟเวอร์ (`/opt/lampp/eform-private/`) กรอกรหัสผ่านบัญชีอ่านอย่างเดียว และตั้ง `public_lookup` เป็น `true` เพื่อเปิดค้นหาบนฟอร์ม ให้ PHP อ่านไฟล์นี้ได้และเก็บไว้นอกโฟลเดอร์ `htdocs` ระบบอ่านการตั้งค่านี้โดยไม่ต้องรีสตาร์ต Apache ผลค้นคืนเฉพาะชื่อเต็มไม่เกิน 8 รายการต่อครั้ง หลังจากพิมพ์อย่างน้อย 3 ตัวอักษร
+
+หากตั้ง `EFORM_HR_DSN`, `EFORM_HR_USER`, `EFORM_HR_PASSWORD` หรือ `EFORM_HR_PUBLIC_LOOKUP` ผ่านสภาพแวดล้อม PHP อยู่แล้ว ค่าที่ตั้งไว้จะถูกใช้ก่อนค่าจากไฟล์

@@ -1,0 +1,6 @@
+{
+  "dsn": "mysql:host=localhost;dbname=sansai_school;charset=utf8mb4",
+  "user": "eform_hr_reader",
+  "password": "",
+  "public_lookup": false
+}

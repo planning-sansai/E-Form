@@ -8,10 +8,18 @@ function respond(mixed $body, int $status = 200): never {
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     exit;
 }
-function reject(string $message, int $status = 422): never {
-    respond(['error' => $message], $status);
+function reject(string $message, int $status = 422, ?string $field = null): never {
+    $body = ['error' => $message];
+    if ($field !== null) $body['field'] = $field;
+    respond($body, $status);
 }
-function searchPersonnel(string $dsn, string $user): never {
+function readPrivateSettings(string $file): array {
+    $docRoot = realpath(($_SERVER['DOCUMENT_ROOT'] ?? '') ?: __DIR__);
+    $path = is_file($file) ? realpath($file) : false;
+    if (!$docRoot || !$path || str_starts_with(strtolower($path), strtolower(rtrim($docRoot, '/\\').DIRECTORY_SEPARATOR))) return [];
+    return json_decode(file_get_contents($path), true, 16, JSON_THROW_ON_ERROR);
+}
+function searchPersonnel(string $dsn, string $user, string $password): never {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') reject('ต้องส่งด้วย POST', 405);
     $query = $_POST['q'] ?? '';
     if (!is_string($query) || strlen($query) > 480 || !mb_check_encoding($query, 'UTF-8'))
@@ -21,7 +29,7 @@ function searchPersonnel(string $dsn, string $user): never {
     if (mb_strlen($query) > 120 || preg_match('/[\x00-\x1f\x7f]/u', $query)) reject('คำค้นไม่ถูกต้อง');
 
     try {
-        $pdo = new PDO($dsn, $user, getenv('EFORM_HR_PASSWORD') ?: '', [
+        $pdo = new PDO($dsn, $user, $password, [
             PDO::ATTR_EMULATE_PREPARES => false,
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_TIMEOUT => 3,
@@ -112,6 +120,176 @@ function record(string $directory, array $samples): array {
     return json_decode(file_get_contents($path),true,512,JSON_THROW_ON_ERROR);
 }
 
+function storedRequests(string $storage): Generator {
+    foreach (glob($storage.'/*/record.json') ?: [] as $path) {
+        yield json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+    }
+}
+
+function trackRequest(string $storage): never {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') reject('ต้องส่งด้วย POST', 405);
+    $token = $_POST['token'] ?? '';
+    $missing = 'ลิงก์ติดตามไม่ถูกต้องหรือไม่พบคำขอ';
+    if (!is_string($token) || !preg_match('/^([a-f0-9]{32})\.([a-f0-9]{64})$/D', $token, $parts)) reject($missing, 404);
+    [, $id, $secret] = $parts;
+    $folder = $storage.'/'.$id;
+    $hashFile = $folder.'/tracking.sha256';
+    $recordFile = $folder.'/record.json';
+    if (!is_file($hashFile) || !is_file($recordFile)) reject($missing, 404);
+    $storedHash = file_get_contents($hashFile);
+    if ($storedHash === false || !hash_equals($storedHash, hash('sha256', $secret))) reject($missing, 404);
+    $row = json_decode(file_get_contents($recordFile), true, 512, JSON_THROW_ON_ERROR);
+    $status = match ($row['loanStatus'] ?? null) {
+        'changes_requested' => 'changes_requested', 'approved' => 'approved', 'released' => 'released', default => 'pending'
+    };
+    respond(['id'=>$id, 'status'=>$status]);
+}
+
+function readCorrection(string $storage): array {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') reject('ต้องส่งด้วย POST', 405);
+    $missing = 'ลิงก์แก้ไขไม่ถูกต้อง หรือคำขอนี้ปิดรับการแก้ไขแล้ว';
+    $token = $_POST['token'] ?? '';
+    if (!is_string($token) || !preg_match('/^([a-f0-9]{32})\.([a-f0-9]{64})$/D', $token, $parts)) reject($missing, 404);
+    [, $id, $secret] = $parts;
+    $path = $storage.'/'.$id.'/record.json';
+    if (!is_file($path)) reject($missing, 404);
+    $row = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+    if (($row['loanStatus'] ?? '') !== 'changes_requested' || !hash_equals($row['correctionSecret'] ?? '', $secret))
+        reject($missing, 404);
+    return $row;
+}
+
+function correctionMinimum(array $row, DateTimeImmutable $today): DateTimeImmutable {
+    $submitted = DateTimeImmutable::createFromFormat('!Y-m-d', $row['date'], $today->getTimezone());
+    return ($submitted ?: $today)->modify('+7 days');
+}
+
+function proofPath(string $folder, array $file, int $index): string {
+    $name = $file['storedName'] ?? '';
+    return $folder.'/'.(preg_match('/^proof-[a-f0-9]{32}\.bin$/D', $name) ? $name : 'proof'.$index.'.bin');
+}
+
+function availableProofs(string $storage, array $row, array $labels): array {
+    $available = [];
+    foreach ($labels as $index => $label) {
+        $file = $row['files'][$index] ?? null;
+        if ($file && $file['label'] === $label && is_file(proofPath($storage.'/'.$row['id'], $file, $index))) {
+            $available[$index] = $file;
+        }
+    }
+    return $available;
+}
+
+function borrowerKey(string $name): string {
+    $name = mb_strtolower(trim($name), 'UTF-8');
+    $name = preg_replace('/^(?:mrs|miss|mr|ms)(?:\.\s*|[\p{Z}\s]+)/u', '', $name);
+    $name = preg_replace('/[\p{Z}\p{Cf}\s]+/u', '', $name);
+    return preg_replace('/^(?:นางสาว|น\.ส\.|นาย|นาง)/u', '', $name);
+}
+
+function hasApprovedLoan(string $storage, string $key): bool {
+    foreach (storedRequests($storage) as $row) {
+        if (($row['loanStatus'] ?? '') === 'approved' && borrowerKey($row['data']['borrower_name'] ?? '') === $key) return true;
+    }
+    return false;
+}
+
+function withLoanLock(string $storage, callable $operation): mixed {
+    $docRoot = realpath(($_SERVER['DOCUMENT_ROOT'] ?? '') ?: __DIR__);
+    $private = realpath($storage);
+    if (!$docRoot || !$private || str_starts_with(strtolower($private.DIRECTORY_SEPARATOR), strtolower(rtrim($docRoot, '/\\').DIRECTORY_SEPARATOR)))
+        throw new RuntimeException('Storage must be outside the document root');
+    $lock = fopen($private.'/.loan-workflow.lock', 'c');
+    if (!$lock) throw new RuntimeException('Cannot open loan workflow lock');
+    try {
+        if (!flock($lock, LOCK_EX)) throw new RuntimeException('Cannot acquire loan workflow lock');
+        return $operation();
+    } finally {
+        fclose($lock);
+    }
+}
+
+function writeRecord(string $folder, array $row): void {
+    $pending = $folder.'/pending.json';
+    try {
+        if (file_put_contents($pending, json_encode($row, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) === false ||
+            !rename($pending, $folder.'/record.json')) throw new RuntimeException('Request commit failed');
+    } finally {
+        if (is_file($pending)) unlink($pending);
+    }
+}
+
+function updateLoanStatus(string $storage, string $action, DateTimeZone $timezone): array {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') reject('ต้องส่งด้วย POST', 405);
+    if (!hash_equals('finance', $_SERVER['HTTP_X_EFORM_REQUEST'] ?? '')) reject('คำขอไม่ถูกต้อง', 403);
+    record($storage, []);
+    return withLoanLock($storage, function () use ($storage, $action, $timezone): array {
+        $row = record($storage, []);
+        $status = $row['loanStatus'] ?? 'pending';
+        $now = (new DateTimeImmutable('now', $timezone))->format(DATE_ATOM);
+        if ($action === 'approve') {
+            if ($status === 'approved') return $row;
+            if ($status !== 'pending') reject('อนุมัติได้เฉพาะคำขอที่รออนุมัติ', 409);
+            $key = borrowerKey($row['data']['borrower_name'] ?? '');
+            if ($key === '') reject('คำขอนี้ไม่มีชื่อผู้ยืมที่ตรวจสอบได้', 409);
+            if (hasApprovedLoan($storage, $key)) reject('ชื่อผู้ยืมนี้มีคำขอที่อนุมัติและยังไม่ได้ปิดยอด', 409);
+            $row['loanStatus'] = 'approved';
+            $row['approvedAt'] = $now;
+        } elseif ($action === 'return') {
+            if ($status !== 'pending') reject('ส่งกลับได้เฉพาะคำขอที่รออนุมัติ', 409);
+            $rawNote = $_POST['note'] ?? '';
+            $note = is_string($rawNote) ? trim($rawNote) : '';
+            if ($note === '' || strlen($note) > 8000 || !mb_check_encoding($note, 'UTF-8') || mb_strlen($note, 'UTF-8') > 1000)
+                reject('กรุณาระบุสิ่งที่ต้องแก้ไข ความยาวไม่เกิน 1,000 ตัวอักษร');
+            $row['loanStatus'] = 'changes_requested';
+            $row['correctionNote'] = $note;
+            $row['correctionSecret'] = bin2hex(random_bytes(32));
+            $row['returnedAt'] = $now;
+        } else {
+            if ($status === 'released') return $row;
+            if ($status !== 'approved') reject('ต้องอนุมัติคำขอก่อนจึงจะปิดยอดได้', 409);
+            $row['loanStatus'] = 'released';
+            $row['releasedAt'] = $now;
+        }
+        writeRecord($storage.'/'.$row['id'], $row);
+        return $row;
+    });
+}
+
+function saveCorrection(string $storage, string $kind, array $data, array $uploads, string $key, DateTimeZone $timezone): array {
+    return withLoanLock($storage, function () use ($storage, $kind, $data, $uploads, $key, $timezone): array {
+        $row = readCorrection($storage);
+        if (hasApprovedLoan($storage, $key)) reject('ยังยื่นคำขอด้วยชื่อนี้ไม่ได้ กรุณาติดต่อฝ่ายการเงิน', 409);
+        $folder = $storage.'/'.$row['id'];
+        $staged = [];
+        try {
+            $files = [];
+            foreach ($uploads as $index => $upload) {
+                if (isset($upload['temp'])) {
+                    $upload['storedName'] = 'proof-'.bin2hex(random_bytes(16)).'.bin';
+                    $path = proofPath($folder, $upload, $index);
+                    if (!move_uploaded_file($upload['temp'], $path)) throw new RuntimeException('Revision proof move failed');
+                    $staged[] = $path;
+                    unset($upload['temp']);
+                }
+                $files[] = $upload;
+            }
+            $row['kind'] = $kind;
+            $row['data'] = $data;
+            $row['files'] = $files;
+            $row['policyVersion'] = 2;
+            $row['revisedAt'] = (new DateTimeImmutable('now', $timezone))->format(DATE_ATOM);
+            $row['loanStatus'] = 'pending';
+            unset($row['correctionSecret']);
+            writeRecord($folder, $row);
+            return $row;
+        } catch (Throwable $e) {
+            foreach ($staged as $path) unlink($path);
+            throw $e;
+        }
+    });
+}
+
 function costInSatang(string $value): ?int {
     if (!preg_match('/^(?:\d{1,6}|\d{1,3},\d{3})(?:\.\d{1,2})?$/D',$value)) return null;
     [$whole,$fraction] = array_pad(explode('.',str_replace(',','',$value)),2,'');
@@ -155,8 +333,9 @@ function calculateEstimate(array $data, array $rows): array {
         $data[$row.'_total'] = '';
         if ($people === '' && $rate === '' && $days === '') continue;
         $cost = costInSatang($rate);
-        if (!preg_match('/^\d{1,4}$/D',$people) || !preg_match('/^\d{1,4}$/D',$days) || $cost === null)
-            reject('กรุณากรอกจำนวนคน บาทต่อคน และจำนวนวันให้ครบในแถวที่ใช้');
+        if (!preg_match('/^\d{1,4}$/D',$people)) reject('กรุณาตรวจจำนวนคนในรายการประมาณการ', field: $row.'_people');
+        if ($cost === null) reject('กรุณาตรวจจำนวนบาทต่อคนในรายการประมาณการ', field: $row.'_rate');
+        if (!preg_match('/^\d{1,4}$/D',$days)) reject('กรุณาตรวจจำนวนวันในรายการประมาณการ', field: $row.'_days');
         $subtotal = (int)$people*$cost*(int)$days;
         $data[$row.'_total'] = formatEstimate($subtotal);
         $total += $subtotal;
@@ -165,7 +344,7 @@ function calculateEstimate(array $data, array $rows): array {
     foreach (['venue_cost','transport_1_amount','transport_2_amount','other_1_amount','other_2_amount'] as $key) {
         if ($data[$key] === '') continue;
         $cost = costInSatang($data[$key]);
-        if ($cost === null) reject('กรุณาตรวจรูปแบบจำนวนเงินในรายการประมาณการ');
+        if ($cost === null) reject('กรุณาตรวจรูปแบบจำนวนเงินในรายการประมาณการ', field: $key);
         $total += $cost;
         $hasTotal = true;
     }
@@ -175,43 +354,62 @@ function calculateEstimate(array $data, array $rows): array {
 }
 
 try {
-    $today = new DateTimeImmutable('today', new DateTimeZone('Asia/Bangkok'));
-    $minimum = $today->modify('+7 days')->format('Y-m-d');
-    $rules = json_decode(file_get_contents(__DIR__.'/assets/rules.json'), true, 512, JSON_THROW_ON_ERROR);
-    $expenseGroups = json_decode(file_get_contents(__DIR__.'/assets/expense-groups.json'),true,512,JSON_THROW_ON_ERROR);
     $storage = getenv('EFORM_STORAGE_DIR') ?: dirname(__DIR__) . DIRECTORY_SEPARATOR . 'eform-private';
     $action = $_GET['action'] ?? '';
-    $hrDsn = getenv('EFORM_HR_DSN') ?: '';
-    $hrUser = getenv('EFORM_HR_USER') ?: '';
-    $personnelLookup = getenv('EFORM_HR_PUBLIC_LOOKUP') === '1' && str_starts_with($hrDsn, 'mysql:') && $hrUser !== '';
-    if ($action === 'personnel') {
-        if (!$personnelLookup) reject('ยังไม่ได้เปิดการค้นหารายชื่อบุคลากร', 404);
-        searchPersonnel($hrDsn, $hrUser);
+    if ($action === 'track') trackRequest($storage);
+    $today = new DateTimeImmutable('today', new DateTimeZone('Asia/Bangkok'));
+    $earliest = $today->modify('+7 days');
+    $minimum = $earliest->format('Y-m-d');
+    $rules = json_decode(file_get_contents(__DIR__.'/assets/rules.json'), true, 512, JSON_THROW_ON_ERROR);
+    $expenseGroups = json_decode(file_get_contents(__DIR__.'/assets/expense-groups.json'),true,512,JSON_THROW_ON_ERROR);
+    if ($action === 'correction') {
+        $row = readCorrection($storage);
+        $labels = $rules[$row['kind']]['files'] ?? [];
+        respond([
+            'id'=>$row['id'], 'kind'=>$row['kind'], 'date'=>$row['date'], 'data'=>$row['data'],
+            'note'=>$row['correctionNote'], 'minDate'=>correctionMinimum($row, $today)->format('Y-m-d'),
+            'proofs'=>array_keys(availableProofs($storage, $row, $labels))
+        ]);
     }
-    if ($action === 'config') respond([
-        'rules'=>$rules, 'expenseGroups'=>$expenseGroups, 'minDate'=>$minimum, 'today'=>$today->format('Y-m-d'),
-        'financePrintedName'=>'นางสาวรัตนาวลี อุระทัย', 'personnelLookup'=>$personnelLookup
-    ]);
+    if (in_array($action, ['config', 'personnel'], true)) {
+        try {
+            $hr = readPrivateSettings($storage.'/hr.local.json');
+        } catch (JsonException | TypeError $e) {
+            error_log('E-Form HR settings are invalid');
+            $hr = [];
+        }
+        $hrDsn = getenv('EFORM_HR_DSN') ?: ($hr['dsn'] ?? '');
+        $hrUser = getenv('EFORM_HR_USER') ?: ($hr['user'] ?? '');
+        $hrPassword = getenv('EFORM_HR_PASSWORD');
+        $hrPassword = $hrPassword !== false ? $hrPassword : ($hr['password'] ?? '');
+        $hrPublicLookup = getenv('EFORM_HR_PUBLIC_LOOKUP');
+        $personnelLookup = ($hrPublicLookup !== false ? $hrPublicLookup === '1' : ($hr['public_lookup'] ?? false) === true)
+            && is_string($hrDsn) && str_starts_with($hrDsn, 'mysql:')
+            && is_string($hrUser) && $hrUser !== '' && is_string($hrPassword);
+        if ($action === 'personnel') {
+            if (!$personnelLookup) reject('ยังไม่ได้เปิดการค้นหารายชื่อบุคลากร', 404);
+            searchPersonnel($hrDsn, $hrUser, $hrPassword);
+        }
+        respond([
+            'rules'=>$rules, 'expenseGroups'=>$expenseGroups, 'minDate'=>$minimum, 'today'=>$today->format('Y-m-d'),
+            'financePrintedName'=>'นางสาวรัตนาวลี อุระทัย', 'personnelLookup'=>$personnelLookup
+        ]);
+    }
     $samples = [];
-    if (in_array($action, ['login','logout','list','record','file'], true)) {
-        $settingsFile = $storage.'/finance.local.json';
-        $docRoot = realpath($_SERVER['DOCUMENT_ROOT'] ?? __DIR__);
-        $configPath = is_file($settingsFile) ? realpath($settingsFile) : false;
-        $settings = $docRoot && $configPath &&
-            !str_starts_with(strtolower($configPath),strtolower($docRoot.DIRECTORY_SEPARATOR))
-            ? json_decode(file_get_contents($configPath),true,16,JSON_THROW_ON_ERROR) : [];
+    if (in_array($action, ['login','logout','list','record','file','approve','release','return'], true)) {
+        $settings = readPrivateSettings($storage.'/finance.local.json');
         financeAuth($action,$settings);
         $samples = demos($rules,$today,$settings);
     }
     if ($action === 'list') {
-        $items = [];
-        foreach (glob($storage.'/*/record.json') ?: [] as $path) {
-            $items[] = json_decode(file_get_contents($path),true,512,JSON_THROW_ON_ERROR);
-        }
+        $items = iterator_to_array(storedRequests($storage), false);
+        foreach ($items as &$item) unset($item['correctionSecret'], $item['correctionNote']);
+        unset($item);
         usort($items, fn($a,$b) => strcmp($b['submittedAt'],$a['submittedAt']));
         respond(array_merge($items,array_values($samples)));
     }
     if ($action === 'record') respond(record($storage,$samples));
+    if (in_array($action, ['approve','release','return'], true)) respond(updateLoanStatus($storage, $action, $today->getTimezone()));
     if ($action === 'file') {
         $row = record($storage,$samples);
         $index = filter_var($_GET['index'] ?? '', FILTER_VALIDATE_INT);
@@ -225,7 +423,7 @@ try {
             echo "หลักฐานสาธิต (ข้อมูลสมมติ)\n".$file['label']."\n".$row['data']['purpose']."\n";
             exit;
         }
-        $path = $storage.'/'.$row['id'].'/proof'.$index.'.bin';
+        $path = proofPath($storage.'/'.$row['id'], $file, $index);
         if (!is_file($path)) reject('ไม่พบหลักฐาน',404);
         $ext = ['application/pdf'=>'pdf','image/jpeg'=>'jpg','image/png'=>'png'][$file['mime']];
         header('Content-Type: '.$file['mime']);
@@ -235,11 +433,16 @@ try {
         readfile($path);
         exit;
     }
-    if ($action !== 'submit') reject('ไม่พบปลายทาง',404);
+    if ($action !== 'submit' && $action !== 'revise') reject('ไม่พบปลายทาง',404);
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') reject('ต้องส่งด้วย POST',405);
     if (!$_POST && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) reject('คำขอมีขนาดใหญ่เกินกำหนด',413);
+    $correction = $action === 'revise' ? readCorrection($storage) : null;
+    if ($correction) {
+        $earliest = correctionMinimum($correction, $today);
+        $minimum = $earliest->format('Y-m-d');
+    }
     $kind = $_POST['kind'] ?? '';
-    if (!is_string($kind) || !isset($rules[$kind])) reject('กรุณาเลือกประเภทคำขอ');
+    if (!is_string($kind) || !isset($rules[$kind])) reject('กรุณาเลือกประเภทคำขอ', field: 'kind');
     try {
         $raw = $_POST['data'] ?? '';
         if (!is_string($raw) || strlen($raw) > 32768) reject('ข้อมูลแบบฟอร์มไม่ถูกต้อง');
@@ -267,65 +470,83 @@ try {
         $value = $input[$key] ?? '';
         $max = $key === 'use_by_date' ? 10 : $field['max'];
         if (!is_string($value) || mb_strlen($value) > $max || preg_match('/[\x00-\x1f\x7f]/u',$value))
-            reject('กรุณาตรวจสอบ '.$field['label']);
+            reject('กรุณาตรวจสอบ '.$field['label'], field: $key);
         $data[$key] = trim($value);
         if ($data[$key] !== '') {
             foreach ($disallowedKeys as $prefix)
                 if ($key === $prefix || str_starts_with($key,$prefix.'_'))
-                    reject('มีค่าใช้จ่ายที่ไม่อนุญาตสำหรับประเภทคำขอที่เลือก');
+                    reject('มีค่าใช้จ่ายที่ไม่อนุญาตสำหรับประเภทคำขอที่เลือก', field: 'kind');
         }
     }
     $data = calculateEstimate($data,$estimateRows);
     foreach (['borrower_name'=>'ชื่อผู้ยืม','borrower_position'=>'ตำแหน่ง','purpose'=>'รายละเอียดวัตถุประสงค์','use_by_date'=>'วันที่ใช้เงิน','loan_amount'=>'จำนวนเงินที่ขอยืม'] as $key=>$label)
-        if ($data[$key] === '') reject('กรุณากรอก'.$label);
+        if ($data[$key] === '') reject('กรุณากรอก'.$label, field: $key);
     $date = DateTimeImmutable::createFromFormat('!Y-m-d',$data['use_by_date'],$today->getTimezone());
-    if (!$date || $date->format('Y-m-d') !== $data['use_by_date'] || $data['use_by_date'] < $minimum)
-        reject('วันที่ใช้เงินต้องห่างจากวันยื่นอย่างน้อย 7 วัน วันที่เร็วที่สุดคือ '.$minimum);
+    $sameDate = $data['use_by_date'] === ($correction['data']['use_by_date'] ?? null);
+    if (!$date || $date->format('Y-m-d') !== $data['use_by_date'] || (!$sameDate && $data['use_by_date'] < $minimum)) {
+        $displayMinimum = $earliest->format('j/n/').((int)$earliest->format('Y')+543);
+        reject('วันที่ใช้เงินต้องห่างจากวันยื่นอย่างน้อย 7 วัน วันที่เร็วที่สุดคือ '.$displayMinimum, field: 'use_by_date');
+    }
     if (!preg_match('/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/D',$data['loan_amount']))
-        reject('กรุณาตรวจรูปแบบจำนวนเงินที่ขอยืม');
+        reject('กรุณาตรวจรูปแบบจำนวนเงินที่ขอยืม', field: 'loan_amount');
     [$whole,$part] = array_pad(explode('.',str_replace(',','',$data['loan_amount'])),2,'');
     $loanBaht = (int)$whole;
     $loanSatang = (int)str_pad($part,2,'0');
-    if (!$loanBaht && !$loanSatang) reject('จำนวนเงินที่ขอยืมต้องมากกว่า 0');
+    if (!$loanBaht && !$loanSatang) reject('จำนวนเงินที่ขอยืมต้องมากกว่า 0', field: 'loan_amount');
     $data['loan_amount_words'] = thaiMoney($loanBaht,$loanSatang);
     $data['borrower_printed_name'] = $data['borrower_name'];
     $data['receiver_printed_name'] = $data['borrower_name'];
     $data['repayment_period'] = $kind === 'travel' ? '15' : '30';
+    $key = borrowerKey($data['borrower_name']);
+    if ($key === '' || !preg_match('/\p{L}/u', $key)) reject('กรุณากรอกชื่อผู้ยืมให้ถูกต้อง', field: 'borrower_name');
     $uploads = [];
+    $retained = $correction && $kind === $correction['kind'] ? availableProofs($storage, $correction, $rules[$kind]['files']) : [];
+    $newUploadCount = 0;
     $finfo = new finfo(FILEINFO_MIME_TYPE);
     foreach ($rules[$kind]['files'] as $index=>$label) {
         $file = $_FILES['proof'.$index] ?? null;
-        if (!$file || $file['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name']))
-            reject('กรุณาแนบ '.$label.' (ขนาดไม่เกิน 5 MB)');
-        if ($file['size'] <= 0 || $file['size'] > 5*1024*1024) reject('ขนาดไฟล์ไม่ถูกต้องสำหรับ '.$label);
-        $mime = $finfo->file($file['tmp_name']);
-        if (!in_array($mime,['application/pdf','image/jpeg','image/png'],true)) reject('ชนิดไฟล์ไม่ถูกต้องสำหรับ '.$label);
-        $uploads[] = ['label'=>$label,'mime'=>$mime,'temp'=>$file['tmp_name']];
-    }
-    if (count($_FILES) !== count($uploads)) reject('จำนวนหลักฐานไม่ตรงกับประเภทคำขอ');
-    if (!is_dir($storage) && !mkdir($storage,0700,true) && !is_dir($storage)) throw new RuntimeException('Storage creation failed');
-    $docRoot = realpath($_SERVER['DOCUMENT_ROOT'] ?? __DIR__);
-    $private = realpath($storage);
-    if (!$docRoot || !$private || str_starts_with(strtolower($private.DIRECTORY_SEPARATOR), strtolower($docRoot.DIRECTORY_SEPARATOR)))
-        throw new RuntimeException('Storage must be outside the document root');
-    $id = bin2hex(random_bytes(16));
-    $folder = $storage.'/'.$id;
-    if (!mkdir($folder,0700)) throw new RuntimeException('Request directory creation failed');
-    try {
-        $files = [];
-        foreach ($uploads as $index=>$upload) {
-            if (!move_uploaded_file($upload['temp'],$folder.'/proof'.$index.'.bin')) throw new RuntimeException('Upload move failed');
-            $files[] = ['label'=>$upload['label'],'mime'=>$upload['mime']];
+        if (!$file && isset($retained[$index])) {
+            $uploads[] = $retained[$index];
+            continue;
         }
-        $row = ['id'=>$id,'date'=>$today->format('Y-m-d'),'submittedAt'=>(new DateTimeImmutable('now',$today->getTimezone()))->format(DATE_ATOM),'kind'=>$kind,'policyVersion'=>2,'data'=>$data,'files'=>$files];
-        if (file_put_contents($folder.'/pending.json',json_encode($row,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)) === false ||
-            !rename($folder.'/pending.json',$folder.'/record.json')) throw new RuntimeException('Request commit failed');
-    } catch (Throwable $e) {
-        foreach (glob($folder.'/*') ?: [] as $path) unlink($path);
-        rmdir($folder);
-        throw $e;
+        if (!$file || $file['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($file['tmp_name']))
+            reject('กรุณาแนบ '.$label.' (ขนาดไม่เกิน 5 MB)', field: 'proof'.$index);
+        if ($file['size'] <= 0 || $file['size'] > 5*1024*1024) reject('ขนาดไฟล์ไม่ถูกต้องสำหรับ '.$label, field: 'proof'.$index);
+        $mime = $finfo->file($file['tmp_name']);
+        if (!in_array($mime,['application/pdf','image/jpeg','image/png'],true)) reject('ชนิดไฟล์ไม่ถูกต้องสำหรับ '.$label, field: 'proof'.$index);
+        $uploads[] = ['label'=>$label,'mime'=>$mime,'temp'=>$file['tmp_name']];
+        $newUploadCount++;
     }
-    respond(['id'=>$id,'date'=>$row['date'],'data'=>$data],201);
+    if (count($_FILES) !== $newUploadCount) reject('จำนวนหลักฐานไม่ตรงกับประเภทคำขอ');
+    if ($correction) {
+        $row = saveCorrection($storage, $kind, $data, $uploads, $key, $today->getTimezone());
+        respond(['id'=>$row['id'],'date'=>$row['date'],'data'=>$row['data']]);
+    }
+    if (!is_dir($storage) && !mkdir($storage,0700,true) && !is_dir($storage)) throw new RuntimeException('Storage creation failed');
+    $trackingSecret = bin2hex(random_bytes(32));
+    $row = withLoanLock($storage, function () use ($storage, $key, $uploads, $today, $kind, $data, $trackingSecret): array {
+        if (hasApprovedLoan($storage, $key)) reject('ยังยื่นคำขอด้วยชื่อนี้ไม่ได้ กรุณาติดต่อฝ่ายการเงิน', 409);
+        $id = bin2hex(random_bytes(16));
+        $folder = $storage.'/'.$id;
+        if (!mkdir($folder,0700)) throw new RuntimeException('Request directory creation failed');
+        try {
+            if (file_put_contents($folder.'/tracking.sha256', hash('sha256', $trackingSecret)) === false)
+                throw new RuntimeException('Cannot write tracking hash');
+            $files = [];
+            foreach ($uploads as $index=>$upload) {
+                if (!move_uploaded_file($upload['temp'],$folder.'/proof'.$index.'.bin')) throw new RuntimeException('Upload move failed');
+                $files[] = ['label'=>$upload['label'],'mime'=>$upload['mime']];
+            }
+            $row = ['id'=>$id,'date'=>$today->format('Y-m-d'),'submittedAt'=>(new DateTimeImmutable('now',$today->getTimezone()))->format(DATE_ATOM),'kind'=>$kind,'policyVersion'=>2,'loanStatus'=>'pending','data'=>$data,'files'=>$files];
+            writeRecord($folder, $row);
+            return $row;
+        } catch (Throwable $e) {
+            foreach (glob($folder.'/*') ?: [] as $path) unlink($path);
+            rmdir($folder);
+            throw $e;
+        }
+    });
+    respond(['id'=>$row['id'],'date'=>$row['date'],'data'=>$data,'trackingToken'=>$row['id'].'.'.$trackingSecret],201);
 } catch (Throwable $e) {
     error_log('E-Form: '.$e->getMessage());
     reject('ระบบบันทึกไม่สำเร็จ กรุณาติดต่อฝ่ายการเงิน',500);
